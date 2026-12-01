@@ -7,20 +7,23 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 
-TEST_MODE_REPLAY_TODAY = False
+TEST_MODE_REPLAY_TODAY = True
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 TG_BASE = "".join(["https://", "api.", "telegram.", "org", "/bot"]) + TELEGRAM_BOT_TOKEN
 
 CAPITAL = 600000
 LEVERAGE = 5
-MAX_PAIRS_PER_DAY = 6
+MAX_PAIRS_NORMAL = 6
+MAX_PAIRS_LOW_VIX = 3
 MAX_PAIRS_PER_SECTOR = 2
-NOTIONAL_PER_PAIR = (CAPITAL * LEVERAGE) / MAX_PAIRS_PER_DAY
+NOTIONAL_PER_PAIR = (CAPITAL * LEVERAGE) / MAX_PAIRS_NORMAL
 NOTIONAL_PER_LEG = NOTIONAL_PER_PAIR / 2
 COST_PER_PAIR = 250.0
 
-Z_ENTRY = 2.0
+Z_ENTRY_NORMAL = 2.0
+Z_ENTRY_LOW_VIX = 2.35
+LOW_VIX_THRESHOLD = 11.5
 Z_EXIT_TARGET = 0.0
 Z_STOP_LOSS = 3.2
 MIN_TARGET_GROSS_PNL = 400.0
@@ -32,21 +35,21 @@ TIMEFRAME = "15m"
 IST = pytz.timezone("Asia/Kolkata")
 
 PAIRS_WATCHLIST = [
-    ("ICICIBANK.NS", "AXISBANK.NS", "Fixed", "Banking"),
     ("SBIN.NS", "BANKBARODA.NS", "Fixed", "Banking"),
     ("INFY.NS", "TCS.NS", "Fixed", "IT"),
+    ("ICICIBANK.NS", "AXISBANK.NS", "Fixed", "Banking"),
     ("HCLTECH.NS", "TECHM.NS", "Fixed", "IT"),
+    ("BPCL.NS", "IOC.NS", "Fixed", "Oil & Gas"),
     ("TATASTEEL.NS", "JSWSTEEL.NS", "Fixed", "Metals"),
-    ("HINDALCO.NS", "VEDL.NS", "Fixed", "Metals"),
     ("PNB.NS", "CANBK.NS", "Buffer", "Banking"),
     ("HDFCBANK.NS", "KOTAKBANK.NS", "Buffer", "Banking"),
     ("WIPRO.NS", "LTM.NS", "Buffer", "IT"),
-    ("BPCL.NS", "IOC.NS", "Buffer", "Oil & Gas"),
-    ("M&M.NS", "MARUTI.NS", "Buffer", "Auto"),
+    ("HINDALCO.NS", "VEDL.NS", "Buffer", "Metals"),
     ("BAJAJ-AUTO.NS", "EICHERMOT.NS", "Buffer", "Auto"),
-    ("SUNPHARMA.NS", "CIPLA.NS", "Buffer", "Pharma"),
-    ("HINDUNILVR.NS", "BRITANNIA.NS", "Buffer", "FMCG"),
+    ("M&M.NS", "MARUTI.NS", "Buffer", "Auto"),
     ("BEL.NS", "HAL.NS", "Buffer", "Defense"),
+    ("SUNPHARMA.NS", "CIPLA.NS", "Buffer", "Pharma"),
+    ("NTPC.NS", "POWERGRID.NS", "Buffer", "Power"),
 ]
 
 def send_telegram(text):
@@ -60,6 +63,15 @@ def send_telegram(text):
         )
     except Exception as e:
         print(f"Telegram send failed: {e}")
+
+def get_india_vix():
+    try:
+        vix_df = yf.download("^INDIAVIX", period="5d", interval="1d", progress=False)
+        close_col = vix_df.get("Close") if isinstance(vix_df.columns, pd.MultiIndex) else vix_df.get("Close")
+        val = float(close_col.dropna().values.item(-1))
+        return round(val, 2)
+    except Exception:
+        return 14.0
 
 def fetch_all_prices():
     tickers = sorted({sym for sa, sb, _, _ in PAIRS_WATCHLIST for sym in (sa, sb)})
@@ -90,7 +102,7 @@ def get_metrics(df_slice, sym_a, sym_b):
     gamma = cov_xy / var_y if var_y != 0 else 1.0
     return {"pa": float(sa.iloc[-1]), "pb": float(sb.iloc[-1]), "z": float(z), "gamma": round(gamma, 3)}
 
-def process_bar(df_slice, ts, active, closed, used, traded_today, sec_counts):
+def process_bar(df_slice, ts, active, closed, used, traded_today, sec_counts, z_entry, max_pairs):
     t = ts.time()
     for pname in list(active.keys()):
         tr = active.get(pname)
@@ -151,16 +163,16 @@ def process_bar(df_slice, ts, active, closed, used, traded_today, sec_counts):
             if sec_counts.get(sec, 0) >= MAX_PAIRS_PER_SECTOR:
                 continue
             m = get_metrics(df_slice, sa, sb)
-            if m and Z_ENTRY <= abs(m.get("z")) < Z_STOP_LOSS:
+            if m and z_entry <= abs(m.get("z")) < Z_STOP_LOSS:
                 cands.append((abs(m.get("z")), 1 if pool == "Fixed" else 0, sa, sb, pool, sec, m))
         cands.sort(reverse=True)
         for _, _, sa, sb, pool, sec, m in cands:
-            if len(active) + len(closed) >= MAX_PAIRS_PER_DAY:
+            if len(active) + len(closed) >= max_pairs:
                 break
             if sa in used or sb in used or sec_counts.get(sec, 0) >= MAX_PAIRS_PER_SECTOR:
                 continue
             pname = f"{sa[:-3]}/{sb[:-3]}"
-            direction = "SHORT" if m.get("z") >= Z_ENTRY else "LONG"
+            direction = "SHORT" if m.get("z") >= z_entry else "LONG"
             qa = int(round(NOTIONAL_PER_LEG / m.get("pa")))
             qb = int(round(NOTIONAL_PER_LEG / m.get("pb")))
             active[pname] = {
@@ -194,8 +206,17 @@ def process_bar(df_slice, ts, active, closed, used, traded_today, sec_counts):
 
 def main():
     active, closed, used, traded_today, sec_counts = {}, [], set(), set(), {}
+    vix = get_india_vix()
+    low_vix_mode = vix < LOW_VIX_THRESHOLD
+    z_entry = Z_ENTRY_LOW_VIX if low_vix_mode else Z_ENTRY_NORMAL
+    max_pairs = MAX_PAIRS_LOW_VIX if low_vix_mode else MAX_PAIRS_NORMAL
+    regime_txt = f"LOW-VIX GUARD ({vix})" if low_vix_mode else f"NORMAL ({vix})"
+
     mode_lbl = "REPLAY MODE" if TEST_MODE_REPLAY_TODAY else "LIVE PAPER MODE"
-    banner = f"🤖 *NSE 15-Pair Paper Bot Started* [{mode_lbl}]\nCapital: `₹{CAPITAL:,.0f}` (5x MIS) | Max 6 Pairs"
+    banner = (
+        f"🤖 *NSE 15-Pair Bot V3 Started* [{mode_lbl}]\n"
+        f"• VIX: `{regime_txt}` | Entry: `±{z_entry}σ` | Max Pairs: `{max_pairs}`"
+    )
     print(banner.replace("*", "").replace("`", ""))
     send_telegram(banner)
 
@@ -204,7 +225,7 @@ def main():
         last_day = df.index[-1].date()
         day_bars = df.loc[df.index.date == last_day].index
         for ts in day_bars:
-            process_bar(df.loc[:ts], ts, active, closed, used, traded_today, sec_counts)
+            process_bar(df.loc[:ts], ts, active, closed, used, traded_today, sec_counts, z_entry, max_pairs)
     else:
         while True:
             now = datetime.datetime.now(IST)
@@ -215,7 +236,7 @@ def main():
                 break
             try:
                 df = fetch_all_prices()
-                process_bar(df, now, active, closed, used, traded_today, sec_counts)
+                process_bar(df, now, active, closed, used, traded_today, sec_counts, z_entry, max_pairs)
             except Exception as e:
                 print(f"[{now.strftime('%H:%M')}] Error: {e}")
             time.sleep(300)
