@@ -1,4 +1,5 @@
 import os
+import json
 import time
 import datetime
 import pytz
@@ -7,59 +8,63 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 
-TEST_MODE_REPLAY_TODAY = False
+# ==========================================
+# V9 LIVE & REPLAY CONFIGURATION
+# ==========================================
+TEST_MODE_REPLAY_TODAY = False       # True = replay most recent trading day; False = live paper mode
+COMPOUND_CAPITAL = False            # True = scale notional with realized P&L; False = fixed ₹9L/pair
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-TG_BASE = "".join(["https://", "api.", "telegram.", "org", "/bot"]) + TELEGRAM_BOT_TOKEN
+TG_BASE = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+STATE_FILE = "v9_state.json"
 
-CAPITAL = 600000
+INITIAL_CAPITAL = 600000.0
 LEVERAGE = 5
-MAX_PAIRS_NORMAL = 6
-MAX_PAIRS_LOW_VIX = 3
-MAX_PAIRS_PER_SECTOR = 2
-NOTIONAL_PER_PAIR = (CAPITAL * LEVERAGE) / MAX_PAIRS_NORMAL
-NOTIONAL_PER_LEG = NOTIONAL_PER_PAIR / 2
-COST_PER_PAIR = 250.0
+MAX_PAIRS_PER_DAY = 3               # 3 x ₹9L = ₹27L max exposure (90% of ₹30L buying power)
+MAX_PAIRS_PER_SECTOR = 1
+BASE_NOTIONAL_PER_PAIR = 900000.0   # ₹9,00,000 notional per pair (₹4,50,000 per leg)
+COST_PER_PAIR = 275.0
 
-Z_ENTRY_NORMAL = 2.0
-Z_ENTRY_LOW_VIX = 2.35
-LOW_VIX_THRESHOLD = 11.5
-Z_EXIT_TARGET = 0.0
-Z_STOP_LOSS = 3.2
-MIN_TARGET_GROSS_PNL = 400.0
-ENTRY_START = datetime.time(10, 15)
-ENTRY_END = datetime.time(13, 30)
+Z_ENTRY = 2.4
+Z_EXIT_TARGET = 0.2
+BASE_HARD_SL_INR = -3750.0
+BASE_TARGET_EARLY = 900.0           # Target gross before 14:15 IST
+BASE_TARGET_LATE = 525.0            # Step-down target gross from 14:15 to 15:10 IST
+LATE_TARGET_TIME = datetime.time(14, 15)
+SL_COOLDOWN_DAYS = 3
+
+ENTRY_START = datetime.time(10, 30)
+ENTRY_END = datetime.time(13, 15)
 EXIT_TIME_LIMIT = datetime.time(15, 10)
 LOOKBACK = 20
 TIMEFRAME = "15m"
 IST = pytz.timezone("Asia/Kolkata")
 
 PAIRS_WATCHLIST = [
+    ("BAJAJ-AUTO.NS", "EICHERMOT.NS", "Buffer", "Auto"),
+    ("ICICIBANK.NS", "AXISBANK.NS", "Fixed", "Banking"),
+    ("HDFCBANK.NS", "KOTAKBANK.NS", "Buffer", "Banking"),
+    ("BPCL.NS", "IOC.NS", "Fixed", "Oil & Gas"),
+    ("M&M.NS", "MARUTI.NS", "Buffer", "Auto"),
+    ("NTPC.NS", "POWERGRID.NS", "Buffer", "Power"),
+    ("HINDALCO.NS", "VEDL.NS", "Buffer", "Metals"),
+    ("BEL.NS", "HAL.NS", "Buffer", "Defense"),
+    ("WIPRO.NS", "LTM.NS", "Buffer", "IT"),
+    ("PNB.NS", "CANBK.NS", "Buffer", "Banking"),
+    ("SUNPHARMA.NS", "DRREDDY.NS", "Buffer", "Pharma"),
     ("SBIN.NS", "BANKBARODA.NS", "Fixed", "Banking"),
     ("INFY.NS", "TCS.NS", "Fixed", "IT"),
-    ("ICICIBANK.NS", "AXISBANK.NS", "Fixed", "Banking"),
     ("HCLTECH.NS", "TECHM.NS", "Fixed", "IT"),
-    ("BPCL.NS", "IOC.NS", "Fixed", "Oil & Gas"),
-    ("TATASTEEL.NS", "JSWSTEEL.NS", "Fixed", "Metals"),
-    ("PNB.NS", "CANBK.NS", "Buffer", "Banking"),
-    ("HDFCBANK.NS", "KOTAKBANK.NS", "Buffer", "Banking"),
-    ("WIPRO.NS", "LTM.NS", "Buffer", "IT"),
-    ("HINDALCO.NS", "VEDL.NS", "Buffer", "Metals"),
-    ("BAJAJ-AUTO.NS", "EICHERMOT.NS", "Buffer", "Auto"),
-    ("M&M.NS", "MARUTI.NS", "Buffer", "Auto"),
-    ("BEL.NS", "HAL.NS", "Buffer", "Defense"),
-    ("SUNPHARMA.NS", "CIPLA.NS", "Buffer", "Pharma"),
-    ("NTPC.NS", "POWERGRID.NS", "Buffer", "Power"),
 ]
+
 
 def send_telegram(text):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
     try:
-        clean_text = text.replace("*", "")
         resp = requests.post(
-            TG_BASE + "/sendMessage",
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": clean_text},
+            f"{TG_BASE}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "Markdown"},
             timeout=10,
         )
         if not resp.ok:
@@ -67,75 +72,118 @@ def send_telegram(text):
     except Exception as e:
         print(f"Telegram send failed: {e}")
 
-def get_india_vix():
-    try:
-        vix_df = yf.download("^INDIAVIX", period="5d", interval="1d", progress=False)
-        close_col = vix_df.get("Close") if isinstance(vix_df.columns, pd.MultiIndex) else vix_df.get("Close")
-        val = float(close_col.dropna().values.item(-1))
-        return round(val, 2)
-    except Exception:
-        return 14.0
 
-def fetch_all_prices():
+def load_state():
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"equity": INITIAL_CAPITAL, "cooldowns": {}}
+
+
+def save_state(state):
+    try:
+        with open(STATE_FILE, "w") as f:
+            json.dump(state, f, indent=2)
+    except Exception as e:
+        print(f"Failed to save state: {e}")
+
+
+def is_in_cooldown(pname, trade_date_str, trading_days, cooldowns):
+    sl_date_str = cooldowns.get(pname)
+    if not sl_date_str:
+        return False
+    elapsed = sum(1 for d in trading_days if sl_date_str < d <= trade_date_str)
+    return elapsed < SL_COOLDOWN_DAYS
+
+
+def fetch_prices(drop_incomplete_bar=False):
     tickers = sorted({sym for sa, sb, _, _ in PAIRS_WATCHLIST for sym in (sa, sb)})
     raw = yf.download(tickers, period="7d", interval=TIMEFRAME, auto_adjust=True, progress=False)
     data = raw.get("Close") if isinstance(raw.columns, pd.MultiIndex) else raw
-    data = data.dropna(axis=1, how="all").ffill().dropna()
-    if data.index.tz is None:
-        data.index = data.index.tz_localize("UTC").tz_convert(IST)
-    else:
-        data.index = data.index.tz_convert(IST)
+    data = data.dropna(axis=1, how="all").dropna(how="all").ffill()
+    data.index = (
+        data.index.tz_localize("UTC").tz_convert(IST)
+        if data.index.tz is None
+        else data.index.tz_convert(IST)
+    )
+    if drop_incomplete_bar and not data.empty:
+        now = datetime.datetime.now(IST)
+        current_bar_open = now.replace(minute=(now.minute // 15) * 15, second=0, microsecond=0)
+        data = data.loc[data.index < current_bar_open]
     return data
 
-def get_metrics(df_slice, sym_a, sym_b):
-    if sym_a not in df_slice.columns or sym_b not in df_slice.columns:
-        return None
-    sa = df_slice.get(sym_a).tail(LOOKBACK + 5)
-    sb = df_slice.get(sym_b).tail(LOOKBACK + 5)
-    if len(sa) < LOOKBACK:
-        return None
-    ratio = sa / sb
-    mean = ratio.rolling(LOOKBACK).mean().iloc[-1]
-    std = ratio.rolling(LOOKBACK).std().iloc[-1]
-    if std == 0 or np.isnan(std):
-        return None
-    z = (ratio.iloc[-1] - mean) / std
-    cov_xy = float(sa.tail(LOOKBACK).cov(sb.tail(LOOKBACK)))
-    var_y = float(sb.tail(LOOKBACK).var())
-    gamma = cov_xy / var_y if var_y != 0 else 1.0
-    return {"pa": float(sa.iloc[-1]), "pb": float(sb.iloc[-1]), "z": float(z), "gamma": round(gamma, 3)}
 
-def process_bar(df_slice, ts, active, closed, used, traded_today, sec_counts, z_entry, max_pairs):
-    t = ts.time()
+def get_z_series(df_slice, sa, sb):
+    if sa not in df_slice.columns or sb not in df_slice.columns:
+        return None
+    pair_df = df_slice[[sa, sb]].dropna().tail(LOOKBACK + 5)
+    if len(pair_df) < LOOKBACK + 2:
+        return None
+
+    s_a = pair_df[sa]
+    s_b = pair_df[sb]
+    ratio = s_a / s_b
+    mean = ratio.rolling(LOOKBACK).mean()
+    std = ratio.rolling(LOOKBACK).std()
+    z_ser = (ratio - mean) / std
+
+    if np.isnan(z_ser.iloc[-1]) or np.isnan(z_ser.iloc[-2]):
+        return None
+
+    return {
+        "pa": float(s_a.iloc[-1]),
+        "pb": float(s_b.iloc[-1]),
+        "z_now": float(z_ser.iloc[-1]),
+        "z_prev": float(z_ser.iloc[-2]),
+    }
+
+
+def process_step(
+    df_slice, eval_dt, trading_days, active, closed, used, traded_today, sec_cnt, state, params
+):
+    t = eval_dt.time()
+    trade_date_str = eval_dt.strftime("%Y-%m-%d")
+    cooldowns = state["cooldowns"]
+
+    # 1. Evaluate Exits
     for pname in list(active.keys()):
-        tr = active.get(pname)
-        m = get_metrics(df_slice, tr.get("sa"), tr.get("sb"))
+        tr = active[pname]
+        m = get_z_series(df_slice, tr["sa"], tr["sb"])
         if not m:
             continue
-        if tr.get("dir") == "SHORT":
-            gross = (tr.get("ea") - m.get("pa")) * tr.get("qa") + (m.get("pb") - tr.get("eb")) * tr.get("qb")
+
+        if tr["dir"] == "SHORT":
+            gross = (tr["ea"] - m["pa"]) * tr["qa"] + (m["pb"] - tr["eb"]) * tr["qb"]
         else:
-            gross = (m.get("pa") - tr.get("ea")) * tr.get("qa") + (tr.get("eb") - m.get("pb")) * tr.get("qb")
+            gross = (m["pa"] - tr["ea"]) * tr["qa"] + (tr["eb"] - m["pb"]) * tr["qb"]
+
+        hit_tgt = (tr["dir"] == "SHORT" and m["z_now"] <= Z_EXIT_TARGET) or (
+            tr["dir"] == "LONG" and m["z_now"] >= -Z_EXIT_TARGET
+        )
+        req_gross = params["tgt_late"] if t >= LATE_TARGET_TIME else params["tgt_early"]
 
         reason = None
-        hit_zero = (tr.get("dir") == "SHORT" and m.get("z") <= Z_EXIT_TARGET) or (
-            tr.get("dir") == "LONG" and m.get("z") >= Z_EXIT_TARGET
-        )
         if t >= EXIT_TIME_LIMIT:
             reason = "Time Exit (15:10)"
-        elif hit_zero and gross >= MIN_TARGET_GROSS_PNL:
-            reason = "Target (0.0σ)"
-        elif abs(m.get("z")) >= Z_STOP_LOSS:
-            reason = f"Stop-Loss ({m.get('z'):+.2f}σ)"
+        elif gross <= params["hard_sl"]:
+            reason = "Hard Rupee SL"
+            cooldowns[pname] = trade_date_str
+            save_state(state)
+        elif hit_tgt and gross >= req_gross:
+            reason = "Target (Late)" if t >= LATE_TARGET_TIME else "Target Reached"
 
         if reason:
             net = gross - COST_PER_PAIR
-            roi = (net / (NOTIONAL_PER_PAIR / LEVERAGE)) * 100
+            margin_used = params["notional_pair"] / LEVERAGE
+            roi = (net / margin_used) * 100
             tr.update({
-                "exit_time": ts.strftime("%H:%M"),
-                "exit_a": round(m.get("pa"), 2),
-                "exit_b": round(m.get("pb"), 2),
-                "exit_z": round(m.get("z"), 2),
+                "exit_time": eval_dt.strftime("%H:%M"),
+                "exit_a": round(m["pa"], 2),
+                "exit_b": round(m["pb"], 2),
+                "exit_z": round(m["z_now"], 2),
                 "reason": reason,
                 "gross_pnl": round(gross, 2),
                 "costs": COST_PER_PAIR,
@@ -143,126 +191,172 @@ def process_bar(df_slice, ts, active, closed, used, traded_today, sec_counts, z_
                 "roi_pct": round(roi, 2),
             })
             closed.append(tr)
-            used.discard(tr.get("sa"))
-            used.discard(tr.get("sb"))
+            used.discard(tr["sa"])
+            used.discard(tr["sb"])
             del active[pname]
-            print(f"[EXIT] {ts.strftime('%H:%M')} | {pname} | {reason} | Net: ₹{net:+8.2f} ({roi:+.2f}%)")
+
+            print(f"[EXIT] {eval_dt.strftime('%H:%M')} | {pname} | {reason} | Net: ₹{net:+8.2f} ({roi:+.2f}%)")
             icon = "✅" if net >= 0 else "🛑"
             send_telegram(
-                f"{icon} *EXIT: {pname}* ({tr.get('sector')})\n"
-                f"• Time: `{ts.strftime('%H:%M')}` | Reason: *{reason}*\n"
-                f"• Exit Prices: `{m.get('pa'):.2f}` / `{m.get('pb'):.2f}`\n"
+                f"{icon} *EXIT: {pname}* ({tr['sector']})\n"
+                f"• Time: `{eval_dt.strftime('%H:%M')}` | Reason: *{reason}*\n"
+                f"• Exit Prices: `{m['pa']:.2f}` / `{m['pb']:.2f}` (`Z: {m['z_now']:+.2f}σ`)\n"
                 f"• Net P&L: *₹{net:+,.2f}* (`{roi:+.2f}%` margin ROI)"
             )
 
+    # 2. Evaluate Entries (Reversal Hook: |z_now| >= 2.4 and |z_now| < |z_prev|)
     if ENTRY_START <= t <= ENTRY_END:
         cands = []
         for sa, sb, pool, sec in PAIRS_WATCHLIST:
             pname = f"{sa[:-3]}/{sb[:-3]}"
-            if pname in active or pname in traded_today:
+            if is_in_cooldown(pname, trade_date_str, trading_days, cooldowns):
                 continue
-            if sa in used or sb in used:
+            if pname in active or pname in traded_today or sa in used or sb in used:
                 continue
-            if sec_counts.get(sec, 0) >= MAX_PAIRS_PER_SECTOR:
+            if sec_cnt.get(sec, 0) >= MAX_PAIRS_PER_SECTOR:
                 continue
-            m = get_metrics(df_slice, sa, sb)
-            if m and z_entry <= abs(m.get("z")) < Z_STOP_LOSS:
-                cands.append((abs(m.get("z")), 1 if pool == "Fixed" else 0, sa, sb, pool, sec, m))
+
+            m = get_z_series(df_slice, sa, sb)
+            if not m:
+                continue
+
+            if abs(m["z_now"]) >= Z_ENTRY and abs(m["z_now"]) < abs(m["z_prev"]):
+                cands.append((abs(m["z_now"]), sa, sb, pool, sec, m))
+
         cands.sort(reverse=True)
-        for _, _, sa, sb, pool, sec, m in cands:
-            if len(active) + len(closed) >= max_pairs:
+        for _, sa, sb, pool, sec, m in cands:
+            if len(active) + len(closed) >= MAX_PAIRS_PER_DAY:
                 break
-            if sa in used or sb in used or sec_counts.get(sec, 0) >= MAX_PAIRS_PER_SECTOR:
+            if sa in used or sb in used or sec_cnt.get(sec, 0) >= MAX_PAIRS_PER_SECTOR:
                 continue
+
             pname = f"{sa[:-3]}/{sb[:-3]}"
-            direction = "SHORT" if m.get("z") >= z_entry else "LONG"
-            qa = int(round(NOTIONAL_PER_LEG / m.get("pa")))
-            qb = int(round(NOTIONAL_PER_LEG / m.get("pb")))
+            direction = "SHORT" if m["z_now"] > 0 else "LONG"
+            qa = int(round(params["notional_leg"] / m["pa"]))
+            qb = int(round(params["notional_leg"] / m["pb"]))
+
             active[pname] = {
-                "date": ts.strftime("%Y-%m-%d"),
+                "date": trade_date_str,
                 "pair": pname,
                 "pool": pool,
                 "sector": sec,
                 "sa": sa,
                 "sb": sb,
                 "dir": direction,
-                "entry_time": ts.strftime("%H:%M"),
-                "entry_z": round(m.get("z"), 2),
-                "gamma": m.get("gamma"),
-                "ea": round(m.get("pa"), 2),
-                "eb": round(m.get("pb"), 2),
+                "entry_time": eval_dt.strftime("%H:%M"),
+                "entry_z": round(m["z_now"], 2),
+                "prev_z": round(m["z_prev"], 2),
+                "ea": round(m["pa"], 2),
+                "eb": round(m["pb"], 2),
                 "qa": qa,
                 "qb": qb,
             }
-            used.add(sa)
-            used.add(sb)
+            used.update([sa, sb])
             traded_today.add(pname)
-            sec_counts[sec] = sec_counts.get(sec, 0) + 1
-            act = f"SELL {qa} {sa[:-3]} / BUY {qb} {sb[:-3]}" if direction == "SHORT" else f"BUY {qa} {sa[:-3]} / SELL {qb} {sb[:-3]}"
-            print(f"[ENTRY] {ts.strftime('%H:%M')} | {pname} ({sec}) | Z:{m.get('z'):+5.2f} | {act}")
+            sec_cnt[sec] = sec_cnt.get(sec, 0) + 1
+
+            act = (
+                f"SELL {qa} {sa[:-3]} / BUY {qb} {sb[:-3]}"
+                if direction == "SHORT"
+                else f"BUY {qa} {sa[:-3]} / SELL {qb} {sb[:-3]}"
+            )
+            notional_lakhs = params["notional_pair"] / 100000.0
+            print(f"[ENTRY] {eval_dt.strftime('%H:%M')} | {pname} ({sec}) | Z:{m['z_now']:+5.2f} | {act}")
             send_telegram(
-                f"🚀 *ENTRY: {pname}* [{pool} | {sec}]\n"
-                f"• Time: `{ts.strftime('%H:%M')}` | Z-Score: `{m.get('z'):+.2f}σ`\n"
+                f"🚀 *ENTRY: {pname}* [{sec}]\n"
+                f"• Time: `{eval_dt.strftime('%H:%M')}` | Z-Hook: `{m['z_prev']:+.2f}σ` → `{m['z_now']:+.2f}σ`\n"
                 f"• Action: *{act}*\n"
-                f"• Prices: `{m.get('pa'):.2f}` / `{m.get('pb'):.2f}` (₹5L Notional)"
+                f"• Prices: `{m['pa']:.2f}` / `{m['pb']:.2f}` (₹{notional_lakhs:.1f}L Notional)"
             )
 
+
 def main():
-    active, closed, used, traded_today, sec_counts = {}, [], set(), set(), {}
-    vix = get_india_vix()
-    low_vix_mode = vix < LOW_VIX_THRESHOLD
-    z_entry = Z_ENTRY_LOW_VIX if low_vix_mode else Z_ENTRY_NORMAL
-    max_pairs = MAX_PAIRS_LOW_VIX if low_vix_mode else MAX_PAIRS_NORMAL
-    regime_txt = f"LOW-VIX GUARD ({vix})" if low_vix_mode else f"NORMAL ({vix})"
+    active, closed, used, traded_today, sec_cnt = {}, [], set(), set(), {}
+    state = load_state()
+
+    scale = (state["equity"] / INITIAL_CAPITAL) if COMPOUND_CAPITAL else 1.0
+    params = {
+        "notional_pair": BASE_NOTIONAL_PER_PAIR * scale,
+        "notional_leg": (BASE_NOTIONAL_PER_PAIR * scale) / 2.0,
+        "hard_sl": BASE_HARD_SL_INR * scale,
+        "tgt_early": BASE_TARGET_EARLY * scale,
+        "tgt_late": BASE_TARGET_LATE * scale,
+    }
 
     mode_lbl = "REPLAY MODE" if TEST_MODE_REPLAY_TODAY else "LIVE PAPER MODE"
     banner = (
-        f"🤖 *NSE 15-Pair Bot V3 Started* [{mode_lbl}]\n"
-        f"• VIX: `{regime_txt}` | Entry: `±{z_entry}σ` | Max Pairs: `{max_pairs}`"
+        f"🤖 *NSE 14-Pair Bot V9 Started* [{mode_lbl}]\n"
+        f"• Notional/Pair: `₹{params['notional_pair']:,.0f}` | Entry: `±{Z_ENTRY}σ Hook` | Hard SL: `₹{params['hard_sl']:,.0f}`"
     )
     print(banner.replace("*", "").replace("`", ""))
     send_telegram(banner)
 
     if TEST_MODE_REPLAY_TODAY:
-        df = fetch_all_prices()
+        df = fetch_prices(drop_incomplete_bar=False)
+        trading_days = sorted({d.strftime("%Y-%m-%d") for d in df.index.date})
         last_day = df.index[-1].date()
         day_bars = df.loc[df.index.date == last_day].index
         for ts in day_bars:
-            process_bar(df.loc[:ts], ts, active, closed, used, traded_today, sec_counts, z_entry, max_pairs)
+            process_step(
+                df.loc[:ts], ts, trading_days, active, closed, used, traded_today, sec_cnt, state, params
+            )
     else:
+        last_processed_bar = None
+        forced_1510_done = False
+
         while True:
             now = datetime.datetime.now(IST)
             if now.time() < datetime.time(9, 15):
-                time.sleep(60)
+                time.sleep(30)
                 continue
             if now.time() >= datetime.time(15, 15):
                 break
-            try:
-                df = fetch_all_prices()
-                process_bar(df, now, active, closed, used, traded_today, sec_counts, z_entry, max_pairs)
-            except Exception as e:
-                print(f"[{now.strftime('%H:%M')}] Error: {e}")
-            time.sleep(300)
+
+            is_1510_exit = now.time() >= EXIT_TIME_LIMIT and not forced_1510_done and bool(active)
+            is_bar_boundary = (now.minute % 15 == 0) and (now.second >= 12)
+
+            if is_1510_exit or is_bar_boundary:
+                try:
+                    df = fetch_prices(drop_incomplete_bar=not is_1510_exit)
+                    if not df.empty:
+                        latest_bar = df.index[-1]
+                        if is_1510_exit or latest_bar != last_processed_bar:
+                            trading_days = sorted({d.strftime("%Y-%m-%d") for d in df.index.date})
+                            process_step(
+                                df, now, trading_days, active, closed, used, traded_today, sec_cnt, state, params
+                            )
+                            last_processed_bar = latest_bar
+                            if is_1510_exit:
+                                forced_1510_done = True
+                except Exception as e:
+                    print(f"[{now.strftime('%H:%M')}] Error: {e}")
+                time.sleep(20)
+            else:
+                time.sleep(5)
 
     if closed:
         out = pd.DataFrame(closed).drop(columns=["sa", "sb"])
-        trade_date = str(out.get("date").values.item(0))
-        fname = f"paper_trades_v2_{trade_date}.csv"
+        trade_date = str(out["date"].iloc[0])
+        fname = f"paper_trades_v9_{trade_date}.csv"
         out.to_csv(fname, index=False)
         net_sum = out["net_pnl"].sum()
-        roi_tot = (net_sum / CAPITAL) * 100
+        if not TEST_MODE_REPLAY_TODAY:
+            state["equity"] = round(state["equity"] + net_sum, 2)
+            save_state(state)
+        roi_tot = (net_sum / INITIAL_CAPITAL) * 100
         summary = (
-            f"📊 *Daily Summary ({trade_date})*\n"
-            f"• Trades Completed: `{len(out)} / {max_pairs}`\n"
+            f"📊 *V9 Daily Summary ({trade_date})*\n"
+            f"• Trades Completed: `{len(out)} / {MAX_PAIRS_PER_DAY}`\n"
             f"• Net P&L: *₹{net_sum:+,.2f}*\n"
             f"• Capital ROI: `{roi_tot:+.2f}%` | Saved: `{fname}`"
         )
         print(summary.replace("*", "").replace("`", ""))
         send_telegram(summary)
     else:
-        msg = "ℹ️ *Daily Summary:* No pairs crossed ±2.0σ during today's window."
-        print(msg.replace("*", ""))
+        msg = f"ℹ️ *V9 Daily Summary:* No pairs triggered the `±{Z_ENTRY}σ` reversal hook today."
+        print(msg.replace("*", "").replace("`", ""))
         send_telegram(msg)
+
 
 if __name__ == "__main__":
     main()
