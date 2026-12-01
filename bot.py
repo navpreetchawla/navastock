@@ -56,11 +56,14 @@ def send_telegram(text):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
     try:
-        requests.post(
+        clean_text = text.replace("*", "")
+        resp = requests.post(
             TG_BASE + "/sendMessage",
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "Markdown"},
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": clean_text},
             timeout=10,
         )
+        if not resp.ok:
+            print("Telegram API error:", resp.text)
     except Exception as e:
         print(f"Telegram send failed: {e}")
 
