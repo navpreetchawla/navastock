@@ -250,7 +250,7 @@ def main():
         roi_tot = (net_sum / CAPITAL) * 100
         summary = (
             f"📊 *Daily Summary ({trade_date})*\n"
-            f"• Trades Completed: `{len(out)} / {MAX_PAIRS_PER_DAY}`\n"
+            f"• Trades Completed: `{len(out)} / {max_pairs}`\n"
             f"• Net P&L: *₹{net_sum:+,.2f}*\n"
             f"• Capital ROI: `{roi_tot:+.2f}%` | Saved: `{fname}`"
         )
