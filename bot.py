@@ -9,27 +9,28 @@ import numpy as np
 import yfinance as yf
 
 # ==========================================
-# V9 LIVE & REPLAY CONFIGURATION
+# V10-FINAL LIVE & REPLAY CONFIGURATION
 # ==========================================
 TEST_MODE_REPLAY_TODAY = False       # True = replay most recent trading day; False = live paper mode
 COMPOUND_CAPITAL = False            # True = scale notional with realized P&L; False = fixed ₹9L/pair
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 TG_BASE = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
-STATE_FILE = "v9_state.json"
+STATE_FILE = "v10_state.json"
 
 INITIAL_CAPITAL = 600000.0
 LEVERAGE = 5
-MAX_PAIRS_PER_DAY = 3               # 3 x ₹9L = ₹27L max exposure (90% of ₹30L buying power)
+MAX_CONCURRENT_PAIRS = 3            # Never exceed 3 x ₹9L = ₹27L (90% of ₹30L buying power)
+MAX_PAIRS_PER_DAY = 4               # Allows 1 recycled slot if a morning trade closes before 13:15
 MAX_PAIRS_PER_SECTOR = 1
 BASE_NOTIONAL_PER_PAIR = 900000.0   # ₹9,00,000 notional per pair (₹4,50,000 per leg)
-COST_PER_PAIR = 275.0
+COST_PER_PAIR = 415.0               # Actual NSE MIS STT (0.025% sell) + brokerage + charges for ₹9L
 
 Z_ENTRY = 2.4
 Z_EXIT_TARGET = 0.2
 BASE_HARD_SL_INR = -3750.0
-BASE_TARGET_EARLY = 900.0           # Target gross before 14:15 IST
-BASE_TARGET_LATE = 525.0            # Step-down target gross from 14:15 to 15:10 IST
+BASE_TARGET_EARLY = 950.0           # Target gross before 14:15 IST (nets ₹535+ after ₹415 fees)
+BASE_TARGET_LATE = 600.0            # Step-down target gross from 14:15 to 15:10 IST
 LATE_TARGET_TIME = datetime.time(14, 15)
 SL_COOLDOWN_DAYS = 3
 
@@ -40,21 +41,20 @@ LOOKBACK = 20
 TIMEFRAME = "15m"
 IST = pytz.timezone("Asia/Kolkata")
 
+# 12 Validated Pure-Play Operational Pairs (10 V9-Core + 2 V10 Winners)
 PAIRS_WATCHLIST = [
-    ("BAJAJ-AUTO.NS", "EICHERMOT.NS", "Buffer", "Auto"),
-    ("ICICIBANK.NS", "AXISBANK.NS", "Fixed", "Banking"),
-    ("HDFCBANK.NS", "KOTAKBANK.NS", "Buffer", "Banking"),
-    ("BPCL.NS", "IOC.NS", "Fixed", "Oil & Gas"),
-    ("M&M.NS", "MARUTI.NS", "Buffer", "Auto"),
-    ("NTPC.NS", "POWERGRID.NS", "Buffer", "Power"),
-    ("HINDALCO.NS", "VEDL.NS", "Buffer", "Metals"),
-    ("BEL.NS", "HAL.NS", "Buffer", "Defense"),
-    ("WIPRO.NS", "LTM.NS", "Buffer", "IT"),
-    ("PNB.NS", "CANBK.NS", "Buffer", "Banking"),
-    ("SUNPHARMA.NS", "DRREDDY.NS", "Buffer", "Pharma"),
-    ("SBIN.NS", "BANKBARODA.NS", "Fixed", "Banking"),
-    ("INFY.NS", "TCS.NS", "Fixed", "IT"),
-    ("HCLTECH.NS", "TECHM.NS", "Fixed", "IT"),
+    ("BAJAJ-AUTO.NS", "EICHERMOT.NS", "Core", "Auto"),
+    ("ICICIBANK.NS", "AXISBANK.NS", "Core", "Banking-Pvt"),
+    ("HDFCBANK.NS", "KOTAKBANK.NS", "Core", "Banking-Pvt"),
+    ("TVSMOTOR.NS", "HEROMOTOCO.NS", "Core", "TwoWheeler"),
+    ("SBILIFE.NS", "HDFCLIFE.NS", "Core", "Insurance"),
+    ("BPCL.NS", "IOC.NS", "Core", "Oil-OMCs"),
+    ("M&M.NS", "MARUTI.NS", "Core", "Auto-PV"),
+    ("NTPC.NS", "POWERGRID.NS", "Core", "Power-Util"),
+    ("HINDALCO.NS", "VEDL.NS", "Core", "Metals"),
+    ("BEL.NS", "HAL.NS", "Core", "Defense"),
+    ("WIPRO.NS", "LTM.NS", "Core", "IT"),
+    ("PNB.NS", "CANBK.NS", "Core", "Banking-PSU"),
 ]
 
 
@@ -193,6 +193,7 @@ def process_step(
             closed.append(tr)
             used.discard(tr["sa"])
             used.discard(tr["sb"])
+            sec_cnt[tr["sector"]] = max(0, sec_cnt.get(tr["sector"], 1) - 1)
             del active[pname]
 
             print(f"[EXIT] {eval_dt.strftime('%H:%M')} | {pname} | {reason} | Net: ₹{net:+8.2f} ({roi:+.2f}%)")
@@ -225,6 +226,8 @@ def process_step(
 
         cands.sort(reverse=True)
         for _, sa, sb, pool, sec, m in cands:
+            if len(active) >= MAX_CONCURRENT_PAIRS:
+                break
             if len(active) + len(closed) >= MAX_PAIRS_PER_DAY:
                 break
             if sa in used or sb in used or sec_cnt.get(sec, 0) >= MAX_PAIRS_PER_SECTOR:
@@ -285,7 +288,7 @@ def main():
 
     mode_lbl = "REPLAY MODE" if TEST_MODE_REPLAY_TODAY else "LIVE PAPER MODE"
     banner = (
-        f"🤖 *NSE 14-Pair Bot V9 Started* [{mode_lbl}]\n"
+        f"🤖 *NSE 12-Pair Bot V10-Final Started* [{mode_lbl}]\n"
         f"• Notional/Pair: `₹{params['notional_pair']:,.0f}` | Entry: `±{Z_ENTRY}σ Hook` | Hard SL: `₹{params['hard_sl']:,.0f}`"
     )
     print(banner.replace("*", "").replace("`", ""))
@@ -337,7 +340,7 @@ def main():
     if closed:
         out = pd.DataFrame(closed).drop(columns=["sa", "sb"])
         trade_date = str(out["date"].iloc[0])
-        fname = f"paper_trades_v9_{trade_date}.csv"
+        fname = f"paper_trades_v10_{trade_date}.csv"
         out.to_csv(fname, index=False)
         net_sum = out["net_pnl"].sum()
         if not TEST_MODE_REPLAY_TODAY:
@@ -345,7 +348,7 @@ def main():
             save_state(state)
         roi_tot = (net_sum / INITIAL_CAPITAL) * 100
         summary = (
-            f"📊 *V9 Daily Summary ({trade_date})*\n"
+            f"📊 *V10-Final Daily Summary ({trade_date})*\n"
             f"• Trades Completed: `{len(out)} / {MAX_PAIRS_PER_DAY}`\n"
             f"• Net P&L: *₹{net_sum:+,.2f}*\n"
             f"• Capital ROI: `{roi_tot:+.2f}%` | Saved: `{fname}`"
@@ -353,7 +356,7 @@ def main():
         print(summary.replace("*", "").replace("`", ""))
         send_telegram(summary)
     else:
-        msg = f"ℹ️ *V9 Daily Summary:* No pairs triggered the `±{Z_ENTRY}σ` reversal hook today."
+        msg = f"ℹ️ *V10-Final Daily Summary:* No pairs triggered the `±{Z_ENTRY}σ` reversal hook today."
         print(msg.replace("*", "").replace("`", ""))
         send_telegram(msg)
 
