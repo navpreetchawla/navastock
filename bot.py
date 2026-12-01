@@ -7,7 +7,7 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 
-TEST_MODE_REPLAY_TODAY = True
+TEST_MODE_REPLAY_TODAY = False
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 TG_BASE = "".join(["https://", "api.", "telegram.", "org", "/bot"]) + TELEGRAM_BOT_TOKEN
