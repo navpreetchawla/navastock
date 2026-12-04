@@ -1,0 +1,3 @@
+date,pair,pool,sector,dir,entry_time,entry_z,prev_z,ea,eb,qa,qb,exit_time,exit_a,exit_b,exit_z,reason,gross_pnl,costs,net_pnl,roi_pct
+2026-12-04,PNB/CANBK,Core,Banking-PSU,SHORT,10:30,2.83,3.18,149.27,129.1,3015,3486,13:00,148.43,129.08,0.15,Target Reached,2462.91,415.0,2047.91,1.14
+2026-12-04,ICICIBANK/AXISBANK,Core,Banking-Pvt,LONG,10:30,-2.77,-3.38,1656.2,1445.3,272,311,15:10,1662.0,1447.5,2.13,Time Exit (15:10),893.4,415.0,478.4,0.27
