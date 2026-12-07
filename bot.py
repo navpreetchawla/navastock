@@ -14,8 +14,8 @@ import yfinance as yf
 TEST_MODE_REPLAY_TODAY = False          # True = replay most recent trading day; False = live paper mode
 COMPOUND_CAPITAL = False                # True = scale notional with realized P&L; False = fixed ₹9L/pair
 
-# 2nd Trade Execution Config (Leader-Laggard 1.8% 1h Divergence Spread)
-ENABLE_SECOND_TRADE = True              # Set False to run only V10 Pairs; True to allow 2nd trade slot
+# Parallel 2nd Trade Config (Leader-Laggard 1.8% 1h Divergence Spread)
+ENABLE_SECOND_TRADE = True              # True = run 2nd trade slot in parallel with V10 pairs
 SECOND_TRADE_SPREAD_THRESH = 0.018      # 1.8% 1-hour (4-bar) return spread
 SECOND_TRADE_NOTIONAL = 900000.0        # ₹9L total notional (₹4.5L Long Leader + ₹4.5L Short Laggard)
 SECOND_TRADE_TARGET_INR = 2200.0        # Gross target profit before ₹415 charges
@@ -29,7 +29,7 @@ STATE_FILE = "v10_state.json"
 
 INITIAL_CAPITAL = 600000.0
 LEVERAGE = 5
-MAX_CONCURRENT_PAIRS = 3                # Combined V10 pairs + active 2nd trade cap
+MAX_CONCURRENT_PAIRS = 3                # Combined V10 pairs + active 2nd trade cap (3 x ₹9L = ₹27L)
 MAX_PAIRS_PER_DAY = 4                   # Allows recycled V10 slots if morning trades close before 13:15
 MAX_PAIRS_PER_SECTOR = 1
 BASE_NOTIONAL_PER_PAIR = 900000.0       # ₹9,00,000 notional per pair (₹4,50,000 per leg)
@@ -218,7 +218,7 @@ def process_step(
                 f"• Net P&L: *₹{net:+,.2f}* (`{roi:+.2f}%` margin ROI)"
             )
 
-    # 2. Evaluate Exit for Active 2nd Trade (Leader-Laggard Spread)
+    # 2. Evaluate Exit for Active Parallel 2nd Trade (Leader-Laggard Spread)
     st_pos = second_ctx.get("pos")
     if st_pos is not None:
         if st_pos["long"] in df_slice.columns and st_pos["short"] in df_slice.columns:
@@ -276,7 +276,7 @@ def process_step(
                     f"• Net P&L: *₹{net:+,.2f}* (`{roi:+.2f}%` margin ROI)"
                 )
 
-    # 3. Evaluate Primary V10 Pair Entries (Reversal Hook: |z_now| >= 2.4 and |z_now| < |z_prev|)
+    # 3 & 4. Parallel Entry Evaluation (V10 Pairs + 2nd Trade Leader-Laggard Spread)
     if ENTRY_START <= t <= ENTRY_END:
         cands = []
         for sa, sb, pool, sec in PAIRS_WATCHLIST:
@@ -344,53 +344,53 @@ def process_step(
                 f"• Prices: `{m['pa']:.2f}` / `{m['pb']:.2f}` (₹{notional_lakhs:.1f}L Notional)"
             )
 
-    # 4. Evaluate 2nd Trade Execution (Leader-Laggard Spread)
-    if (
-        ENABLE_SECOND_TRADE
-        and second_ctx.get("pos") is None
-        and not second_ctx.get("traded_today")
-        and ENTRY_START <= t <= SECOND_TRADE_ENTRY_END
-        and total_active_slots(active, None) < MAX_CONCURRENT_PAIRS
-    ):
-        ret4 = df_slice.pct_change(4, fill_method=None).iloc[-1].dropna()
-        avail_syms = [s for s in ret4.index if s not in used]
-        if len(avail_syms) >= 6:
-            sub_ret = ret4[avail_syms]
-            best_sym = sub_ret.idxmax()
-            worst_sym = sub_ret.idxmin()
-            spread = float(sub_ret[best_sym] - sub_ret[worst_sym])
+        # Parallel 2nd Trade Entry (Leader-Laggard Spread)
+        if (
+            ENABLE_SECOND_TRADE
+            and second_ctx.get("pos") is None
+            and not second_ctx.get("traded_today")
+            and t <= SECOND_TRADE_ENTRY_END
+            and total_active_slots(active, None) < MAX_CONCURRENT_PAIRS
+        ):
+            ret4 = df_slice.pct_change(4, fill_method=None).iloc[-1].dropna()
+            avail_syms = [s for s in ret4.index if s not in used]
+            if len(avail_syms) >= 6:
+                sub_ret = ret4[avail_syms]
+                best_sym = sub_ret.idxmax()
+                worst_sym = sub_ret.idxmin()
+                spread = float(sub_ret[best_sym] - sub_ret[worst_sym])
 
-            if spread >= SECOND_TRADE_SPREAD_THRESH:
-                ea = float(df_slice[best_sym].dropna().iloc[-1])
-                eb = float(df_slice[worst_sym].dropna().iloc[-1])
-                leg_notional = SECOND_TRADE_NOTIONAL / 2.0
-                qa = int(round(leg_notional / ea))
-                qb = int(round(leg_notional / eb))
+                if spread >= SECOND_TRADE_SPREAD_THRESH:
+                    ea = float(df_slice[best_sym].dropna().iloc[-1])
+                    eb = float(df_slice[worst_sym].dropna().iloc[-1])
+                    leg_notional = SECOND_TRADE_NOTIONAL / 2.0
+                    qa = int(round(leg_notional / ea))
+                    qb = int(round(leg_notional / eb))
 
-                second_ctx["pos"] = {
-                    "long": best_sym,
-                    "short": worst_sym,
-                    "ea": ea,
-                    "eb": eb,
-                    "qa": qa,
-                    "qb": qb,
-                    "spread": spread,
-                    "entry_time": eval_dt.strftime("%H:%M"),
-                }
-                second_ctx["traded_today"] = True
-                used.update([best_sym, worst_sym])
+                    second_ctx["pos"] = {
+                        "long": best_sym,
+                        "short": worst_sym,
+                        "ea": ea,
+                        "eb": eb,
+                        "qa": qa,
+                        "qb": qb,
+                        "spread": spread,
+                        "entry_time": eval_dt.strftime("%H:%M"),
+                    }
+                    second_ctx["traded_today"] = True
+                    used.update([best_sym, worst_sym])
 
-                act_2nd = f"BUY {qa} {best_sym[:-3]} / SELL {qb} {worst_sym[:-3]}"
-                print(
-                    f"[2ND-ENTRY] {eval_dt.strftime('%H:%M')} | L:{best_sym[:-3]} / S:{worst_sym[:-3]} "
-                    f"| Spread:{spread*100:.2f}% | {act_2nd}"
-                )
-                send_telegram(
-                    f"⚡ *2ND-TRADE ENTRY (Leader-Laggard)*\n"
-                    f"• Time: `{eval_dt.strftime('%H:%M')}` | 1h Spread: `+{spread*100:.2f}%`\n"
-                    f"• Action: *{act_2nd}*\n"
-                    f"• Prices: `{ea:.2f}` / `{eb:.2f}` (₹{SECOND_TRADE_NOTIONAL/100000:.1f}L Notional)"
-                )
+                    act_2nd = f"BUY {qa} {best_sym[:-3]} / SELL {qb} {worst_sym[:-3]}"
+                    print(
+                        f"[2ND-ENTRY] {eval_dt.strftime('%H:%M')} | L:{best_sym[:-3]} / S:{worst_sym[:-3]} "
+                        f"| Spread:{spread*100:.2f}% | {act_2nd}"
+                    )
+                    send_telegram(
+                        f"⚡ *2ND-TRADE ENTRY (Leader-Laggard)*\n"
+                        f"• Time: `{eval_dt.strftime('%H:%M')}` | 1h Spread: `+{spread*100:.2f}%`\n"
+                        f"• Action: *{act_2nd}*\n"
+                        f"• Prices: `{ea:.2f}` / `{eb:.2f}` (₹{SECOND_TRADE_NOTIONAL/100000:.1f}L Notional)"
+                    )
 
 
 def main():
@@ -408,7 +408,7 @@ def main():
     }
 
     mode_lbl = "REPLAY MODE" if TEST_MODE_REPLAY_TODAY else "LIVE PAPER MODE"
-    sec_status = "ON (1.8% Spread)" if ENABLE_SECOND_TRADE else "OFF"
+    sec_status = "PARALLEL ON (1.8% Spread)" if ENABLE_SECOND_TRADE else "OFF"
     banner = (
         f"🤖 *NSE 12-Pair Bot V10-Final Started* [{mode_lbl}]\n"
         f"• Notional/Pair: `₹{params['notional_pair']:,.0f}` | Entry: `±{Z_ENTRY}σ Hook` | 2nd Trade: `{sec_status}`"
