@@ -11,8 +11,17 @@ import yfinance as yf
 # ==========================================
 # V10-FINAL LIVE & REPLAY CONFIGURATION
 # ==========================================
-TEST_MODE_REPLAY_TODAY = False       # True = replay most recent trading day; False = live paper mode
-COMPOUND_CAPITAL = False            # True = scale notional with realized P&L; False = fixed ₹9L/pair
+TEST_MODE_REPLAY_TODAY = False          # True = replay most recent trading day; False = live paper mode
+COMPOUND_CAPITAL = False                # True = scale notional with realized P&L; False = fixed ₹9L/pair
+
+# 2nd Trade Execution Config (Leader-Laggard 1.8% 1h Divergence Spread)
+ENABLE_SECOND_TRADE = True              # Set False to run only V10 Pairs; True to allow 2nd trade slot
+SECOND_TRADE_SPREAD_THRESH = 0.018      # 1.8% 1-hour (4-bar) return spread
+SECOND_TRADE_NOTIONAL = 900000.0        # ₹9L total notional (₹4.5L Long Leader + ₹4.5L Short Laggard)
+SECOND_TRADE_TARGET_INR = 2200.0        # Gross target profit before ₹415 charges
+SECOND_TRADE_SL_INR = -3750.0           # Hard gross stop-loss
+SECOND_TRADE_ENTRY_END = datetime.time(13, 0)
+
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 TG_BASE = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
@@ -20,17 +29,17 @@ STATE_FILE = "v10_state.json"
 
 INITIAL_CAPITAL = 600000.0
 LEVERAGE = 5
-MAX_CONCURRENT_PAIRS = 3            # Never exceed 3 x ₹9L = ₹27L (90% of ₹30L buying power)
-MAX_PAIRS_PER_DAY = 4               # Allows 1 recycled slot if a morning trade closes before 13:15
+MAX_CONCURRENT_PAIRS = 3                # Combined V10 pairs + active 2nd trade cap
+MAX_PAIRS_PER_DAY = 4                   # Allows recycled V10 slots if morning trades close before 13:15
 MAX_PAIRS_PER_SECTOR = 1
-BASE_NOTIONAL_PER_PAIR = 900000.0   # ₹9,00,000 notional per pair (₹4,50,000 per leg)
-COST_PER_PAIR = 415.0               # Actual NSE MIS STT (0.025% sell) + brokerage + charges for ₹9L
+BASE_NOTIONAL_PER_PAIR = 900000.0       # ₹9,00,000 notional per pair (₹4,50,000 per leg)
+COST_PER_PAIR = 415.0                   # Actual NSE MIS STT (0.025% sell) + brokerage + charges for ₹9L
 
 Z_ENTRY = 2.4
 Z_EXIT_TARGET = 0.2
 BASE_HARD_SL_INR = -3750.0
-BASE_TARGET_EARLY = 950.0           # Target gross before 14:15 IST (nets ₹535+ after ₹415 fees)
-BASE_TARGET_LATE = 600.0            # Step-down target gross from 14:15 to 15:10 IST
+BASE_TARGET_EARLY = 950.0               # Target gross before 14:15 IST (nets ₹535+ after ₹415 fees)
+BASE_TARGET_LATE = 600.0                # Step-down target gross from 14:15 to 15:10 IST
 LATE_TARGET_TIME = datetime.time(14, 15)
 SL_COOLDOWN_DAYS = 3
 
@@ -141,14 +150,18 @@ def get_z_series(df_slice, sa, sb):
     }
 
 
+def total_active_slots(active, second_trade):
+    return len(active) + (1 if second_trade is not None else 0)
+
+
 def process_step(
-    df_slice, eval_dt, trading_days, active, closed, used, traded_today, sec_cnt, state, params
+    df_slice, eval_dt, trading_days, active, closed, used, traded_today, sec_cnt, state, params, second_ctx
 ):
     t = eval_dt.time()
     trade_date_str = eval_dt.strftime("%Y-%m-%d")
     cooldowns = state["cooldowns"]
 
-    # 1. Evaluate Exits
+    # 1. Evaluate Exits for Active V10 Pairs
     for pname in list(active.keys()):
         tr = active[pname]
         m = get_z_series(df_slice, tr["sa"], tr["sb"])
@@ -205,7 +218,65 @@ def process_step(
                 f"• Net P&L: *₹{net:+,.2f}* (`{roi:+.2f}%` margin ROI)"
             )
 
-    # 2. Evaluate Entries (Reversal Hook: |z_now| >= 2.4 and |z_now| < |z_prev|)
+    # 2. Evaluate Exit for Active 2nd Trade (Leader-Laggard Spread)
+    st_pos = second_ctx.get("pos")
+    if st_pos is not None:
+        if st_pos["long"] in df_slice.columns and st_pos["short"] in df_slice.columns:
+            pa = float(df_slice[st_pos["long"]].dropna().iloc[-1])
+            pb = float(df_slice[st_pos["short"]].dropna().iloc[-1])
+            gross = (pa - st_pos["ea"]) * st_pos["qa"] + (st_pos["eb"] - pb) * st_pos["qb"]
+
+            st_reason = None
+            if t >= EXIT_TIME_LIMIT:
+                st_reason = "Time Exit (15:10)"
+            elif gross <= SECOND_TRADE_SL_INR:
+                st_reason = "2nd Trade Hard SL"
+            elif gross >= SECOND_TRADE_TARGET_INR:
+                st_reason = "2nd Trade Target"
+
+            if st_reason:
+                net = gross - COST_PER_PAIR
+                roi = (net / (SECOND_TRADE_NOTIONAL / LEVERAGE)) * 100
+                pname = f"LL:{st_pos['long'][:-3]}/{st_pos['short'][:-3]}"
+                closed.append({
+                    "date": trade_date_str,
+                    "trade_type": "2ND_LEADER_LAGGARD",
+                    "pair": pname,
+                    "pool": "LeaderLaggard",
+                    "sector": "Cross-Sectional",
+                    "sa": st_pos["long"],
+                    "sb": st_pos["short"],
+                    "dir": "SPREAD",
+                    "entry_time": st_pos["entry_time"],
+                    "exit_time": eval_dt.strftime("%H:%M"),
+                    "entry_z": round(st_pos["spread"] * 100, 2),
+                    "prev_z": 0.0,
+                    "exit_z": 0.0,
+                    "ea": round(st_pos["ea"], 2),
+                    "eb": round(st_pos["eb"], 2),
+                    "exit_a": round(pa, 2),
+                    "exit_b": round(pb, 2),
+                    "qa": st_pos["qa"],
+                    "qb": st_pos["qb"],
+                    "reason": st_reason,
+                    "gross_pnl": round(gross, 2),
+                    "costs": COST_PER_PAIR,
+                    "net_pnl": round(net, 2),
+                    "roi_pct": round(roi, 2),
+                })
+                used.discard(st_pos["long"])
+                used.discard(st_pos["short"])
+                second_ctx["pos"] = None
+
+                print(f"[2ND-EXIT] {eval_dt.strftime('%H:%M')} | {pname} | {st_reason} | Net: ₹{net:+8.2f}")
+                icon = "✅" if net >= 0 else "🛑"
+                send_telegram(
+                    f"{icon} *2ND-TRADE EXIT: {pname}*\n"
+                    f"• Time: `{eval_dt.strftime('%H:%M')}` | Reason: *{st_reason}*\n"
+                    f"• Net P&L: *₹{net:+,.2f}* (`{roi:+.2f}%` margin ROI)"
+                )
+
+    # 3. Evaluate Primary V10 Pair Entries (Reversal Hook: |z_now| >= 2.4 and |z_now| < |z_prev|)
     if ENTRY_START <= t <= ENTRY_END:
         cands = []
         for sa, sb, pool, sec in PAIRS_WATCHLIST:
@@ -226,7 +297,7 @@ def process_step(
 
         cands.sort(reverse=True)
         for _, sa, sb, pool, sec, m in cands:
-            if len(active) >= MAX_CONCURRENT_PAIRS:
+            if total_active_slots(active, second_ctx.get("pos")) >= MAX_CONCURRENT_PAIRS:
                 break
             if len(active) + len(closed) >= MAX_PAIRS_PER_DAY:
                 break
@@ -240,6 +311,7 @@ def process_step(
 
             active[pname] = {
                 "date": trade_date_str,
+                "trade_type": "V10_PAIR",
                 "pair": pname,
                 "pool": pool,
                 "sector": sec,
@@ -272,9 +344,58 @@ def process_step(
                 f"• Prices: `{m['pa']:.2f}` / `{m['pb']:.2f}` (₹{notional_lakhs:.1f}L Notional)"
             )
 
+    # 4. Evaluate 2nd Trade Execution (Leader-Laggard Spread)
+    if (
+        ENABLE_SECOND_TRADE
+        and second_ctx.get("pos") is None
+        and not second_ctx.get("traded_today")
+        and ENTRY_START <= t <= SECOND_TRADE_ENTRY_END
+        and total_active_slots(active, None) < MAX_CONCURRENT_PAIRS
+    ):
+        ret4 = df_slice.pct_change(4, fill_method=None).iloc[-1].dropna()
+        avail_syms = [s for s in ret4.index if s not in used]
+        if len(avail_syms) >= 6:
+            sub_ret = ret4[avail_syms]
+            best_sym = sub_ret.idxmax()
+            worst_sym = sub_ret.idxmin()
+            spread = float(sub_ret[best_sym] - sub_ret[worst_sym])
+
+            if spread >= SECOND_TRADE_SPREAD_THRESH:
+                ea = float(df_slice[best_sym].dropna().iloc[-1])
+                eb = float(df_slice[worst_sym].dropna().iloc[-1])
+                leg_notional = SECOND_TRADE_NOTIONAL / 2.0
+                qa = int(round(leg_notional / ea))
+                qb = int(round(leg_notional / eb))
+
+                second_ctx["pos"] = {
+                    "long": best_sym,
+                    "short": worst_sym,
+                    "ea": ea,
+                    "eb": eb,
+                    "qa": qa,
+                    "qb": qb,
+                    "spread": spread,
+                    "entry_time": eval_dt.strftime("%H:%M"),
+                }
+                second_ctx["traded_today"] = True
+                used.update([best_sym, worst_sym])
+
+                act_2nd = f"BUY {qa} {best_sym[:-3]} / SELL {qb} {worst_sym[:-3]}"
+                print(
+                    f"[2ND-ENTRY] {eval_dt.strftime('%H:%M')} | L:{best_sym[:-3]} / S:{worst_sym[:-3]} "
+                    f"| Spread:{spread*100:.2f}% | {act_2nd}"
+                )
+                send_telegram(
+                    f"⚡ *2ND-TRADE ENTRY (Leader-Laggard)*\n"
+                    f"• Time: `{eval_dt.strftime('%H:%M')}` | 1h Spread: `+{spread*100:.2f}%`\n"
+                    f"• Action: *{act_2nd}*\n"
+                    f"• Prices: `{ea:.2f}` / `{eb:.2f}` (₹{SECOND_TRADE_NOTIONAL/100000:.1f}L Notional)"
+                )
+
 
 def main():
     active, closed, used, traded_today, sec_cnt = {}, [], set(), set(), {}
+    second_ctx = {"pos": None, "traded_today": False}
     state = load_state()
 
     scale = (state["equity"] / INITIAL_CAPITAL) if COMPOUND_CAPITAL else 1.0
@@ -287,9 +408,10 @@ def main():
     }
 
     mode_lbl = "REPLAY MODE" if TEST_MODE_REPLAY_TODAY else "LIVE PAPER MODE"
+    sec_status = "ON (1.8% Spread)" if ENABLE_SECOND_TRADE else "OFF"
     banner = (
         f"🤖 *NSE 12-Pair Bot V10-Final Started* [{mode_lbl}]\n"
-        f"• Notional/Pair: `₹{params['notional_pair']:,.0f}` | Entry: `±{Z_ENTRY}σ Hook` | Hard SL: `₹{params['hard_sl']:,.0f}`"
+        f"• Notional/Pair: `₹{params['notional_pair']:,.0f}` | Entry: `±{Z_ENTRY}σ Hook` | 2nd Trade: `{sec_status}`"
     )
     print(banner.replace("*", "").replace("`", ""))
     send_telegram(banner)
@@ -301,7 +423,7 @@ def main():
         day_bars = df.loc[df.index.date == last_day].index
         for ts in day_bars:
             process_step(
-                df.loc[:ts], ts, trading_days, active, closed, used, traded_today, sec_cnt, state, params
+                df.loc[:ts], ts, trading_days, active, closed, used, traded_today, sec_cnt, state, params, second_ctx
             )
     else:
         last_processed_bar = None
@@ -315,7 +437,8 @@ def main():
             if now.time() >= datetime.time(15, 15):
                 break
 
-            is_1510_exit = now.time() >= EXIT_TIME_LIMIT and not forced_1510_done and bool(active)
+            has_open = bool(active) or (second_ctx.get("pos") is not None)
+            is_1510_exit = now.time() >= EXIT_TIME_LIMIT and not forced_1510_done and has_open
             is_bar_boundary = (now.minute % 15 == 0) and (now.second >= 12)
 
             if is_1510_exit or is_bar_boundary:
@@ -326,7 +449,7 @@ def main():
                         if is_1510_exit or latest_bar != last_processed_bar:
                             trading_days = sorted({d.strftime("%Y-%m-%d") for d in df.index.date})
                             process_step(
-                                df, now, trading_days, active, closed, used, traded_today, sec_cnt, state, params
+                                df, now, trading_days, active, closed, used, traded_today, sec_cnt, state, params, second_ctx
                             )
                             last_processed_bar = latest_bar
                             if is_1510_exit:
@@ -338,7 +461,7 @@ def main():
                 time.sleep(5)
 
     if closed:
-        out = pd.DataFrame(closed).drop(columns=["sa", "sb"])
+        out = pd.DataFrame(closed).drop(columns=["sa", "sb"], errors="ignore")
         trade_date = str(out["date"].iloc[0])
         fname = f"paper_trades_v10_{trade_date}.csv"
         out.to_csv(fname, index=False)
@@ -349,14 +472,14 @@ def main():
         roi_tot = (net_sum / INITIAL_CAPITAL) * 100
         summary = (
             f"📊 *V10-Final Daily Summary ({trade_date})*\n"
-            f"• Trades Completed: `{len(out)} / {MAX_PAIRS_PER_DAY}`\n"
+            f"• Trades Completed: `{len(out)}`\n"
             f"• Net P&L: *₹{net_sum:+,.2f}*\n"
             f"• Capital ROI: `{roi_tot:+.2f}%` | Saved: `{fname}`"
         )
         print(summary.replace("*", "").replace("`", ""))
         send_telegram(summary)
     else:
-        msg = f"ℹ️ *V10-Final Daily Summary:* No pairs triggered the `±{Z_ENTRY}σ` reversal hook today."
+        msg = f"ℹ️ *V10-Final Daily Summary:* No trades triggered today."
         print(msg.replace("*", "").replace("`", ""))
         send_telegram(msg)
 
