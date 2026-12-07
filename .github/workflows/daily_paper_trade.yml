@@ -2,7 +2,7 @@ name: Daily NSE Pairs Paper Trader
 
 on:
   schedule:
-    - cron: '50 3 * * 1-5'
+    - cron: '45 4 * * 1-5'   # 04:45 UTC = 10:15 AM IST (Mon-Fri; 300m to 15:15 IST, under 360m runner cap)
   workflow_dispatch:
 
 permissions:
@@ -11,7 +11,8 @@ permissions:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 370
+    timeout-minutes: 350
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -20,6 +21,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
 
       - name: Install dependencies
         run: pip install yfinance pytz pandas numpy requests
@@ -30,10 +32,11 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python bot.py
 
-      - name: Save CSV results to GitHub
+      - name: Save CSV results and state to GitHub
         run: |
           git config user.name "PaperBot"
-          git config user.email "bot@://github.com"
-          git add *.csv
-          git commit -m "Add daily paper trades CSV" || exit 0
+          git config user.email "bot@users.noreply.github.com"
+          git add --ignore-errors *.csv v10_state.json
+          git commit -m "Update daily paper trades and bot state" || exit 0
+          git pull --rebase origin main
           git push
