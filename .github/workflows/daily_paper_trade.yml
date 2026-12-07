@@ -2,7 +2,7 @@ name: Daily NSE Pairs Paper Trader
 
 on:
   schedule:
-    - cron: '45 4 * * 1-5'   # 04:45 UTC = 10:15 AM IST (Mon-Fri; 300m to 15:15 IST, under 360m runner cap)
+    - cron: '45 4 * * 1-5'   # 04:45 UTC = 10:15 AM IST (Mon-Fri)
   workflow_dispatch:
 
 permissions:
@@ -21,7 +21,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: 'pip'
 
       - name: Install dependencies
         run: pip install yfinance pytz pandas numpy requests
