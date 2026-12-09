@@ -1,9 +1,11 @@
 name: Daily NSE Pairs Paper Trader
 
 on:
-  schedule:
-    - cron: '48 3 * * 1-5'   # 04:45 UTC = 10:15 AM IST (Mon-Fri; 300m to 15:15 IST)
   workflow_dispatch:
+
+concurrency:
+  group: daily-nse-paper-trader
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -32,9 +34,10 @@ jobs:
         run: python bot.py
 
       - name: Save CSV results and state to GitHub
+        if: always()
         run: |
           git config user.name "PaperBot"
-          git config user.email "bot@users.noreply.github.com"
+          git config user.email "bot@https://github.com"
           compgen -G "*.csv" > /dev/null && git add *.csv
           [ -f v10_state.json ] && git add v10_state.json
           git diff --cached --quiet && exit 0
