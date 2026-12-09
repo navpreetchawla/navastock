@@ -2,7 +2,7 @@ name: Daily NSE Pairs Paper Trader
 
 on:
   schedule:
-    - cron: '19 4 * * 1-5'   # 04:45 UTC = 10:15 AM IST (Mon-Fri; 300m to 15:15 IST)
+    - cron: '48 3 * * 1-5'   # 04:45 UTC = 10:15 AM IST (Mon-Fri; 300m to 15:15 IST)
   workflow_dispatch:
 
 permissions:
