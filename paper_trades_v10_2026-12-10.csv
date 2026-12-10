@@ -1,0 +1,2 @@
+date,trade_type,pair,pool,sector,dir,entry_time,exit_time,entry_z,prev_z,exit_z,ea,eb,exit_a,exit_b,qa,qb,reason,gross_pnl,costs,net_pnl,roi_pct
+2026-12-10,STRATEGY_2_LEADER_LAGGARD,LL:HEROMOTOCO/HAL,LeaderLaggard,Cross-Sectional,SPREAD,10:45,11:15,2.66,0.0,0.0,5492.0,5559.0,5494.5,5534.0,82,81,Strategy 2 Target,2230.0,415.0,1815.0,1.01
