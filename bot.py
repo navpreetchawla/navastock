@@ -45,6 +45,21 @@ THIRD_SL_INR = -1800.0  # Hard gross stop-loss
 THIRD_ENTRY_START = datetime.time(9, 30)  # Skip 09:15 open spike
 THIRD_ENTRY_END = datetime.time(14, 15)
 
+# Strategy 4 Config (Nifty ^NSEI 5m Direct ORB + 100-EMA + FVG 2.5R)
+ENABLE_FOURTH_TRADE = True
+S4_SYMBOL = "^NSEI"
+S4_TIMEFRAME = "5m"
+S4_EMA_PERIOD = 100
+S4_ORB_END = datetime.time(9, 20)
+S4_ENTRY_START = datetime.time(9, 20)
+S4_ENTRY_END = datetime.time(11, 0)  # Use datetime.time(13, 0) for wider window
+S4_EXIT_TIME = datetime.time(15, 15)
+S4_RR_TARGET = 2.5
+S4_MAX_STOP_PTS = 40.0  # None for uncapped; 40.0 pts caps 1-lot risk at ₹3,000
+S4_REQUIRE_LONG_ABOVE_PREV_CLOSE = True
+S4_LOT_SIZE = 75
+S4_COST_PER_TRADE = 60.0
+
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 TG_BASE = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
@@ -52,7 +67,7 @@ STATE_FILE = "v10_state.json"
 
 INITIAL_CAPITAL = 600000.0
 LEVERAGE = 5
-MAX_CONCURRENT_PAIRS = 3  # Total active slots across Strategy 1, 2, and 3
+MAX_CONCURRENT_PAIRS = 4  # Total active slots across Strategy 1, 2, 3, and 4
 MAX_PAIRS_PER_DAY = 4  # Max Strategy 1 pair entries per day
 MAX_PAIRS_PER_SECTOR = 1
 BASE_NOTIONAL_PER_PAIR = 900000.0  # ₹9,00,000 notional per pair (₹4,50,000 per leg)
@@ -175,6 +190,58 @@ def fetch_prices(drop_incomplete_bar=False):
   return data
 
 
+def fetch_prices_5m(period="10d", drop_incomplete_bar=False):
+  raw = yf.download(
+      S4_SYMBOL,
+      period=period,
+      interval=S4_TIMEFRAME,
+      auto_adjust=True,
+      progress=False,
+  )
+  if raw is None or raw.empty:
+    return pd.DataFrame()
+  if isinstance(raw.columns, pd.MultiIndex):
+    raw.columns = raw.columns.get_level_values(0)
+  df = raw[["Open", "High", "Low", "Close"]].rename(
+      columns={"Open": "open", "High": "high", "Low": "low", "Close": "close"}
+  ).dropna()
+  if df.empty:
+    return pd.DataFrame()
+  df.index = (
+      df.index.tz_localize("UTC").tz_convert(IST)
+      if df.index.tz is None
+      else df.index.tz_convert(IST)
+  )
+  if drop_incomplete_bar and not df.empty:
+    now = datetime.datetime.now(IST)
+    current_bar_open = now.replace(
+        minute=(now.minute // 5) * 5, second=0, microsecond=0
+    )
+    df = df.loc[df.index < current_bar_open]
+  df["ema100"] = df["close"].ewm(span=S4_EMA_PERIOD, adjust=False).mean()
+  return df
+
+
+def is_three_candle_fvg(c1, c2, c3, direction):
+  if direction == "LONG":
+    return (float(c2["close"]) > float(c2["open"])) and (
+        float(c3["low"]) > float(c1["high"])
+    )
+  elif direction == "SHORT":
+    return (float(c2["close"]) < float(c2["open"])) and (
+        float(c3["high"]) < float(c1["low"])
+    )
+  return False
+
+
+def get_prev_close_map(df_5m):
+  sess_bars = df_5m.between_time("09:15", "15:30")
+  if sess_bars.empty:
+    return {}
+  daily_closes = sess_bars.groupby(sess_bars.index.date)["close"].last()
+  return daily_closes.shift(1).to_dict()
+
+
 def get_z_series(df_slice, sa, sb, lookback=LOOKBACK):
   if sa not in df_slice.columns or sb not in df_slice.columns:
     return None
@@ -200,10 +267,11 @@ def get_z_series(df_slice, sa, sb, lookback=LOOKBACK):
   }
 
 
-def total_active_slots(active, second_ctx, third_ctx):
+def total_active_slots(active, second_ctx, third_ctx, fourth_ctx=None):
   s2 = 1 if second_ctx.get("pos") is not None else 0
   s3 = 1 if third_ctx.get("pos") is not None else 0
-  return len(active) + s2 + s3
+  s4 = 1 if (fourth_ctx and fourth_ctx.get("pos") is not None) else 0
+  return len(active) + s2 + s3 + s4
 
 
 def process_step(
@@ -219,7 +287,13 @@ def process_step(
     params,
     second_ctx,
     third_ctx,
+    fourth_ctx=None,
+    df_5m_slice=None,
+    prev_close_map=None,
 ):
+  if fourth_ctx is None:
+    fourth_ctx = {"pos": None, "traded_today": False}
+
   t = eval_dt.time()
   hhmm = eval_dt.strftime("%H:%M")
   trade_date_str = eval_dt.strftime("%Y-%m-%d")
@@ -436,7 +510,92 @@ def process_step(
         )
 
   # ==========================================
-  # 4. STRATEGY 1 ENTRIES (V10 Z-Score Pairs)
+  # 4. STRATEGY 4 EXITS (Nifty 5m Direct FVG 2.5R)
+  # ==========================================
+  t4_pos = fourth_ctx.get("pos")
+  if t4_pos is not None and df_5m_slice is not None and not df_5m_slice.empty:
+    day_5m = df_5m_slice[df_5m_slice.index.date == eval_dt.date()]
+    if not day_5m.empty:
+      last_bar = day_5m.iloc[-1]
+      hi_px = float(last_bar["high"])
+      lo_px = float(last_bar["low"])
+      cl_px = float(last_bar["close"])
+      op_px = float(last_bar["open"])
+
+      t4_reason = None
+      exit_px = cl_px
+
+      if t >= S4_EXIT_TIME:
+        t4_reason = "EOD Square-Off (15:15)"
+        exit_px = op_px
+      elif t4_pos["dir"] == "LONG":
+        if lo_px <= t4_pos["stop_px"]:
+          t4_reason = "Strategy 4 Stop Loss"
+          exit_px = t4_pos["stop_px"]
+        elif hi_px >= t4_pos["target_px"]:
+          t4_reason = "Strategy 4 Target (2.5R)"
+          exit_px = t4_pos["target_px"]
+      else:
+        if hi_px >= t4_pos["stop_px"]:
+          t4_reason = "Strategy 4 Stop Loss"
+          exit_px = t4_pos["stop_px"]
+        elif lo_px <= t4_pos["target_px"]:
+          t4_reason = "Strategy 4 Target (2.5R)"
+          exit_px = t4_pos["target_px"]
+
+      if t4_reason:
+        pts_pnl = (
+            (exit_px - t4_pos["entry_px"])
+            if t4_pos["dir"] == "LONG"
+            else (t4_pos["entry_px"] - exit_px)
+        )
+        gross = pts_pnl * t4_pos["qty"]
+        net = gross - S4_COST_PER_TRADE
+        roi = (net / 100000.0) * 100.0
+        pname = f"FVG5M:{S4_SYMBOL}"
+        closed.append({
+            "date": trade_date_str,
+            "trade_type": "STRATEGY_4_NIFTY_5M_FVG",
+            "pair": pname,
+            "pool": "Index-5m-FVG",
+            "sector": "Index-Nifty",
+            "sa": S4_SYMBOL,
+            "sb": "",
+            "dir": t4_pos["dir"],
+            "entry_time": t4_pos["entry_time"],
+            "exit_time": hhmm,
+            "entry_z": round(t4_pos["stop_pts"], 2),
+            "prev_z": 0.0,
+            "exit_z": 0.0,
+            "ea": round(t4_pos["entry_px"], 2),
+            "eb": round(t4_pos["stop_px"], 2),
+            "exit_a": round(exit_px, 2),
+            "exit_b": round(t4_pos["target_px"], 2),
+            "qa": t4_pos["qty"],
+            "qb": 0,
+            "reason": t4_reason,
+            "gross_pnl": round(gross, 2),
+            "costs": S4_COST_PER_TRADE,
+            "net_pnl": round(net, 2),
+            "roi_pct": round(roi, 2),
+        })
+        used.discard(S4_SYMBOL)
+        fourth_ctx["pos"] = None
+
+        print(
+            f"[STRATEGY 4 EXIT] {hhmm} | {pname} | {t4_reason} | Net:"
+            f" ₹{net:+8.2f}"
+        )
+        icon = "✅" if net >= 0 else "🛑"
+        send_telegram(
+            f"{icon} *[STRATEGY 4] EXIT (Nifty 5m FVG): {pname}*\n"
+            f"• Time: `{hhmm}` | Reason: *{t4_reason}*\n"
+            f"• Exit Price: `{exit_px:.2f}` (Target `{t4_pos['target_px']:.2f}`)\n"
+            f"• Net P&L: *₹{net:+,.2f}* (`{roi:+.2f}%` on ₹1L sleeve)"
+        )
+
+  # ==========================================
+  # 5. STRATEGY 1 ENTRIES (V10 Z-Score Pairs)
   # ==========================================
   if ENTRY_START <= t <= ENTRY_END:
     v10_count_today = len(active) + sum(
@@ -462,7 +621,7 @@ def process_step(
     cands.sort(reverse=True)
     for _, sa, sb, pool, sec, m in cands:
       if (
-          total_active_slots(active, second_ctx, third_ctx)
+          total_active_slots(active, second_ctx, third_ctx, fourth_ctx)
           >= MAX_CONCURRENT_PAIRS
       ):
         break
@@ -518,14 +677,14 @@ def process_step(
       )
 
   # ==========================================
-  # 5. STRATEGY 2 ENTRIES (Leader-Laggard)
+  # 6. STRATEGY 2 ENTRIES (Leader-Laggard)
   # ==========================================
   if (
       ENABLE_SECOND_TRADE
       and ENTRY_START <= t <= min(ENTRY_END, SECOND_TRADE_ENTRY_END)
       and second_ctx.get("pos") is None
       and not second_ctx.get("traded_today")
-      and total_active_slots(active, second_ctx, third_ctx)
+      and total_active_slots(active, second_ctx, third_ctx, fourth_ctx)
       < MAX_CONCURRENT_PAIRS
   ):
     ret4_df = df_slice.pct_change(4, fill_method=None)
@@ -572,7 +731,7 @@ def process_step(
           )
 
   # ==========================================
-  # 6. STRATEGY 3 ENTRIES (ETF-to-Index)
+  # 7. STRATEGY 3 ENTRIES (ETF-to-Index)
   # ==========================================
   if (
       ENABLE_THIRD_TRADE
@@ -580,7 +739,7 @@ def process_step(
       and third_ctx.get("pos") is None
       and not third_ctx.get("traded_today")
       and THIRD_ETF_SYMBOL not in used
-      and total_active_slots(active, second_ctx, third_ctx)
+      and total_active_slots(active, second_ctx, third_ctx, fourth_ctx)
       < MAX_CONCURRENT_PAIRS
   ):
     m3 = get_z_series(
@@ -630,11 +789,115 @@ def process_step(
             f" (₹{THIRD_NOTIONAL/100000:.1f}L Leg)"
         )
 
+  # ==========================================
+  # 8. STRATEGY 4 ENTRIES (Nifty 5m Direct FVG)
+  # ==========================================
+  if (
+      ENABLE_FOURTH_TRADE
+      and S4_ENTRY_START <= t <= S4_ENTRY_END
+      and fourth_ctx.get("pos") is None
+      and not fourth_ctx.get("traded_today")
+      and S4_SYMBOL not in used
+      and total_active_slots(active, second_ctx, third_ctx, fourth_ctx)
+      < MAX_CONCURRENT_PAIRS
+      and df_5m_slice is not None
+      and not df_5m_slice.empty
+  ):
+    day_5m = df_5m_slice[df_5m_slice.index.date == eval_dt.date()].between_time(
+        "09:15", S4_EXIT_TIME.strftime("%H:%M")
+    )
+    orb_5m = day_5m.between_time("09:15", S4_ORB_END.strftime("%H:%M"), inclusive="left")
+    if len(orb_5m) >= 1 and len(day_5m) >= 4:
+      orb_high = float(orb_5m["high"].max())
+      orb_low = float(orb_5m["low"].min())
+      prev_close = (
+          prev_close_map.get(eval_dt.date(), np.nan)
+          if prev_close_map is not None
+          else np.nan
+      )
+
+      # Evaluate latest completed 5m bar as potential 3rd FVG candle
+      items_5m = list(day_5m.iterrows())
+      if len(items_5m) >= 3:
+        c1, c2, c3 = items_5m[-3][1], items_5m[-2][1], items_5m[-1][1]
+        ema_val = float(c3["ema100"])
+        entry_px = float(c3["close"])
+
+        if orb_high > orb_low and not pd.isna(ema_val):
+          s4_dir = None
+          stop_px = None
+
+          if (
+              entry_px > orb_high
+              and entry_px > ema_val
+              and is_three_candle_fvg(c1, c2, c3, "LONG")
+          ):
+            prev_ok = (
+                not S4_REQUIRE_LONG_ABOVE_PREV_CLOSE
+                or (not pd.isna(prev_close) and entry_px > float(prev_close))
+            )
+            cand_stop = float(min(c2["low"], c3["low"]))
+            stop_pts = entry_px - cand_stop
+            if (
+                prev_ok
+                and stop_pts > 0
+                and (S4_MAX_STOP_PTS is None or stop_pts <= S4_MAX_STOP_PTS)
+            ):
+              s4_dir, stop_px = "LONG", cand_stop
+
+          elif (
+              entry_px < orb_low
+              and entry_px < ema_val
+              and is_three_candle_fvg(c1, c2, c3, "SHORT")
+          ):
+            cand_stop = float(max(c2["high"], c3["high"]))
+            stop_pts = cand_stop - entry_px
+            if stop_pts > 0 and (
+                S4_MAX_STOP_PTS is None or stop_pts <= S4_MAX_STOP_PTS
+            ):
+              s4_dir, stop_px = "SHORT", cand_stop
+
+          if s4_dir is not None:
+            risk_pts = (
+                (entry_px - stop_px) if s4_dir == "LONG" else (stop_px - entry_px)
+            )
+            target_px = (
+                (entry_px + S4_RR_TARGET * risk_pts)
+                if s4_dir == "LONG"
+                else (entry_px - S4_RR_TARGET * risk_pts)
+            )
+            fourth_ctx["pos"] = {
+                "dir": s4_dir,
+                "entry_px": entry_px,
+                "stop_px": stop_px,
+                "target_px": target_px,
+                "stop_pts": risk_pts,
+                "qty": S4_LOT_SIZE,
+                "entry_time": hhmm,
+            }
+            fourth_ctx["traded_today"] = True
+            used.add(S4_SYMBOL)
+
+            act_4th = (
+                f"BUY {S4_LOT_SIZE} {S4_SYMBOL} @ {entry_px:.2f} (SL {stop_px:.2f} / Tgt {target_px:.2f})"
+                if s4_dir == "LONG"
+                else f"SELL {S4_LOT_SIZE} {S4_SYMBOL} @ {entry_px:.2f} (SL {stop_px:.2f} / Tgt {target_px:.2f})"
+            )
+            print(
+                f"[STRATEGY 4 ENTRY] {hhmm} | {S4_SYMBOL} 5m FVG | Stop:{risk_pts:.1f}pt | {act_4th}"
+            )
+            send_telegram(
+                f"🎯 *[STRATEGY 4] ENTRY (Nifty 5m Direct FVG)*\n"
+                f"• Time: `{hhmm}` | Stop Width: `{risk_pts:.1f} pts` (`₹{risk_pts*S4_LOT_SIZE:,.0f}` risk)\n"
+                f"• Action: *{act_4th}*"
+            )
+
 
 def main():
   active, closed, used, traded_today, sec_cnt = {}, [], set(), set(), {}
   second_ctx = {"pos": None, "traded_today": False}
   third_ctx = {"pos": None, "traded_today": False}
+  fourth_ctx = {"pos": None, "traded_today": False}
   state = load_state()
 
   scale = (state["equity"] / INITIAL_CAPITAL) if COMPOUND_CAPITAL else 1.0
@@ -653,23 +916,31 @@ def main():
       if ENABLE_THIRD_TRADE
       else "OFF"
   )
+  s4_lbl = (
+      f"ON ({S4_SYMBOL} 5m {S4_RR_TARGET}R)"
+      if ENABLE_FOURTH_TRADE
+      else "OFF"
+  )
   banner = (
-      f"🤖 *NSE 3-Strategy Bot V10-Final Started* [{mode_lbl}]\n"
+      f"🤖 *NSE 4-Strategy Bot V10-Final Started* [{mode_lbl}]\n"
       f"• Strategy 1 (V10 Pairs): `₹{params['notional_pair']:,.0f}`"
       f" (`±{Z_ENTRY}σ Hook`)\n"
       f"• Strategy 2 (Leader-Laggard): `{s2_lbl}` | Strategy 3"
-      f" (ETF-Index): `{s3_lbl}`"
+      f" (ETF-Index): `{s3_lbl}` | Strategy 4: `{s4_lbl}`"
   )
   print(banner.replace("*", "").replace("`", ""))
   send_telegram(banner)
 
   if TEST_MODE_REPLAY_TODAY:
     df = fetch_prices(drop_incomplete_bar=False)
+    df_5m = fetch_prices_5m(period="60d", drop_incomplete_bar=False) if ENABLE_FOURTH_TRADE else pd.DataFrame()
+    prev_close_map = get_prev_close_map(df_5m) if not df_5m.empty else {}
     if not df.empty:
       trading_days = sorted({d.strftime("%Y-%m-%d") for d in df.index.date})
       last_day = df.index[-1].date()
       day_bars = df.loc[df.index.date == last_day].index
       for ts in day_bars:
+        df_5m_sub = df_5m.loc[:ts] if not df_5m.empty else pd.DataFrame()
         process_step(
             df.loc[:ts],
             ts,
@@ -683,6 +954,9 @@ def main():
             params,
             second_ctx,
             third_ctx,
+            fourth_ctx=fourth_ctx,
+            df_5m_slice=df_5m_sub,
+            prev_close_map=prev_close_map,
         )
   else:
     last_processed_bar = None
@@ -693,45 +967,57 @@ def main():
       if now.time() < datetime.time(9, 15):
         time.sleep(30)
         continue
-      if now.time() >= datetime.time(15, 15):
+      if now.time() >= datetime.time(15, 20):
         break
 
       has_open = (
           bool(active)
           or (second_ctx.get("pos") is not None)
           or (third_ctx.get("pos") is not None)
+          or (fourth_ctx.get("pos") is not None)
       )
       is_1510_exit = (
           now.time() >= EXIT_TIME_LIMIT and not forced_1510_done and has_open
       )
-      is_bar_boundary = (now.minute % 15 == 0) and (now.second >= 12)
+      is_bar_boundary = (now.minute % 5 == 0) and (now.second >= 12)
 
       if is_1510_exit or is_bar_boundary:
         try:
           df = fetch_prices(drop_incomplete_bar=not is_1510_exit)
-          if not df.empty:
-            latest_bar = df.index[-1]
-            if is_1510_exit or latest_bar != last_processed_bar:
-              trading_days = sorted(
-                  {d.strftime("%Y-%m-%d") for d in df.index.date}
-              )
-              process_step(
-                  df,
-                  now,
-                  trading_days,
-                  active,
-                  closed,
-                  used,
-                  traded_today,
-                  sec_cnt,
-                  state,
-                  params,
-                  second_ctx,
-                  third_ctx,
-              )
-              last_processed_bar = latest_bar
-              if is_1510_exit:
-                forced_1510_done = True
+          df_5m = (
+              fetch_prices_5m(period="10d", drop_incomplete_bar=not is_1510_exit)
+              if ENABLE_FOURTH_TRADE
+              else pd.DataFrame()
+          )
+          prev_close_map = get_prev_close_map(df_5m) if not df_5m.empty else {}
+          latest_5m = df_5m.index[-1] if not df_5m.empty else None
+          latest_15m = df.index[-1] if not df.empty else None
+          latest_sig = (latest_15m, latest_5m)
+
+          if not df.empty and (is_1510_exit or latest_sig != last_processed_bar):
+            trading_days = sorted(
+                {d.strftime("%Y-%m-%d") for d in df.index.date}
+            )
+            process_step(
+                df,
+                now,
+                trading_days,
+                active,
+                closed,
+                used,
+                traded_today,
+                sec_cnt,
+                state,
+                params,
+                second_ctx,
+                third_ctx,
+                fourth_ctx=fourth_ctx,
+                df_5m_slice=df_5m,
+                prev_close_map=prev_close_map,
+            )
+            last_processed_bar = latest_sig
+            if is_1510_exit:
+              forced_1510_done = True
         except Exception as e:
           print(f"[{now.strftime('%H:%M')}] Error: {e}")
         time.sleep(20)
